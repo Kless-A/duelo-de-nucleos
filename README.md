@@ -44,7 +44,21 @@ Vercel te da una dirección `https://….vercel.app`. Esa es la que compartes.
 
 Cómo funciona: el celular que crea la sala hace de “servidor” de la pelea y los demás se conectan directo a él (WebRTC).
 Para encontrarse usan el servidor público y gratuito de PeerJS (0.peerjs.com); no hace falta cuenta ni clave.
-Si en alguna red la conexión no llega a abrirse (pasa en algunas redes móviles), agrega un servidor TURN en `config.js`.
+### Si no se pueden unir (arreglado el 14 de diciembre)
+
+- El código de la sala aparece solo cuando la sala ya quedó registrada (antes verás `····`).
+- Si el anfitrión cambia de app para mandar el código (WhatsApp, por ejemplo) o se le apaga la pantalla, la sala se vuelve a registrar sola con el mismo código al regresar.
+- El anfitrión ya no ve el mensaje "No encontré esa sala", que era de un invitado y no de su sala.
+- El invitado busca la sala dos veces y, si no conecta en 25 segundos, ve un mensaje claro y el botón **Reintentar**.
+- Hay más servidores STUN y un servidor TURN público y gratuito de respaldo (Open Relay). El TURN retransmite la partida cuando los celulares no pueden hablarse directo, que es lo que suele fallar con datos móviles o con algunos routers de casa.
+- **Mismo wifi:** muchos routers de casa no dejan que dos celulares de la misma red se hablen directo. Si la conexión directa no abre en 9 segundos, el invitado vuelve a intentar solo por el servidor TURN (verás "Probando por otra ruta…"). Ese tiempo se cambia en `relayAfterMs` de `config.js`.
+
+**Cómo probar:** sube esta versión a Vercel y abre el juego de nuevo en los dos celulares (si estaba instalado, ciérralo del todo y ábrelo otra vez para que cargue la versión nueva). El anfitrión crea la sala y deja esa pantalla abierta; el invitado escribe el código y toca Unirse.
+
+**Si aun así no conectan:** el TURN público de respaldo no está garantizado. Lo confiable es tu propio TURN gratuito:
+1. Crea una cuenta gratis en Metered (Open Relay); el plan gratis trae 20 GB al mes, de sobra para este juego.
+2. Crea una "app" ahí y copia la dirección de credenciales TURN con tu API key (se ve como `https://TU-APP.metered.live/api/v1/turn/credentials?apiKey=...`).
+3. Pégala en `config.js`, en `turnApi`, sube `CACHE` en `sw.js` y vuelve a publicar.
 
 ## Editar personajes
 Todo está en `personajes.js`: nombre, colores, forma del cuerpo, arma, capa, vida, velocidad, daño, fortalezas, debilidades y las 3 habilidades.
@@ -81,4 +95,4 @@ Están al principio de `game.js`, en la lista `STAGES`. Cada uno arma su cielo, 
 - `manifest.webmanifest`, `sw.js`, `icons/`: lo que lo hace instalable.
 - `vercel.json`: encabezados para que el service worker se actualice bien.
 
-Si cambias archivos después de publicar, sube el número en `CACHE` dentro de `sw.js` (ahora está en `duelo-nucleos-v4`; súbelo a `v5`).
+Si cambias archivos después de publicar, sube el número en `CACHE` dentro de `sw.js` (ahora está en `duelo-nucleos-v5`; súbelo a `v6`).

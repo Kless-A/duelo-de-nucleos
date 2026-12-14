@@ -1533,47 +1533,121 @@ function FakePeer(id) { // transporte de prueba entre pestañas del mismo navega
   setTimeout(() => { self._ok = true; H.open && H.open(self.id); }, 120);
   return self;
 }
-function newPeer(id) {
+// Servidores para atravesar el router: STUN (gratis, de Google) y TURN (retransmite cuando los
+// celulares no pueden hablarse directo, algo común en el mismo wifi de casa y con datos móviles).
+let iceCache = null;
+async function iceServers() {
+  if (QS.has('prueba')) return [];
+  if (iceCache && Date.now() - iceCache.t < 30 * 60e3) return iceCache.v;
+  const v = (CFG.iceServers || []).slice();
+  if (CFG.turnApi) { // tu propia cuenta gratuita de Metered (ver README): la opción más confiable
+    try {
+      const ac = new AbortController(), to = setTimeout(() => ac.abort(), 5000);
+      const r = await fetch(CFG.turnApi, { signal: ac.signal }); clearTimeout(to);
+      const j = await r.json(); if (Array.isArray(j)) v.push(...j);
+    } catch (e) {}
+  }
+  const C = window.crypto;
+  if (CFG.openRelay !== false && C && C.subtle) { // TURN público y gratuito de Open Relay, como respaldo
+    try {
+      const te = new TextEncoder(), user = (Math.floor(Date.now() / 1000) + 12 * 3600) + ':duelo';
+      const key = await C.subtle.importKey('raw', te.encode('openrelayprojectsecret'), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+      const sig = new Uint8Array(await C.subtle.sign('HMAC', key, te.encode(user)));
+      const h = 'staticauth.openrelay.metered.ca';
+      v.push({ urls: [`turn:${h}:80`, `turn:${h}:443`, `turn:${h}:443?transport=tcp`, `turns:${h}:443?transport=tcp`], username: user, credential: btoa(String.fromCharCode(...sig)) });
+    } catch (e) {}
+  }
+  if (CFG.openRelay !== false) { // acceso público clásico de Open Relay (usuario y clave conocidos), por si el anterior no responde
+    const h = 'openrelay.metered.ca';
+    v.push({ urls: [`turn:${h}:80`, `turn:${h}:443`, `turn:${h}:443?transport=tcp`], username: 'openrelayproject', credential: 'openrelayproject' });
+  }
+  iceCache = { t: Date.now(), v };
+  return v;
+}
+function newPeer(id, ice, relay) {
   if (QS.has('prueba')) return FakePeer(id);
   if (typeof Peer === 'undefined') throw new Error('nopeer');
-  const opts = Object.assign({ config: { iceServers: CFG.iceServers }, debug: 0 }, CFG.peerServer || {});
+  const config = { iceServers: ice || CFG.iceServers };
+  if (relay) config.iceTransportPolicy = 'relay'; // solo por el servidor TURN, sin intentar la ruta directa
+  const opts = Object.assign({ config, debug: 0 }, CFG.peerServer || {});
   return id ? new Peer(id, opts) : new Peer(opts);
 }
 const CODE_CH = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const genCode = () => Array.from({ length: 4 }, () => CODE_CH[Math.random() * CODE_CH.length | 0]).join('');
+const roomId = code => CFG.peerPrefix + code.toLowerCase();
+const P2P_FAIL = 'Los dos celulares no lograron conectarse entre sí. Toca Reintentar; si sigue igual, que uno de los dos use datos móviles en vez del wifi (ver README para un TURN propio).';
 function netErr(err) {
   const t = err && err.type;
   if (t === 'peer-unavailable') return 'No encontré esa sala. Revisa el código.';
   if (t === 'unavailable-id') return 'Ese código ya está en uso.';
   if (t === 'browser-incompatible') return 'Este navegador no permite jugar en línea.';
+  if (t === 'webrtc') return P2P_FAIL;
   if (IN_ARTIFACT) return onlineUnavailable();
   return 'No se pudo conectar al servidor de salas. Revisa tu internet e inténtalo otra vez.';
 }
 function netClose() {
-  clearTimeout(NET.timer);
+  NET.tok = (NET.tok || 0) + 1;
+  clearTimeout(NET.timer); clearTimeout(NET.rt);
   try { if (NET.peer) NET.peer.destroy(); } catch (e) {}
-  NET.peer = null; NET.conns = []; NET.host = null; NET.isHost = false; NET.slots = [];
+  NET.peer = null; NET.conns = []; NET.host = null; NET.isHost = false; NET.slots = []; NET.ready = false;
 }
-function hostRoom(max) {
+// ---- anfitrión
+async function hostRoom(max) {
   netClose();
-  NET.isHost = true; NET.max = max; NET.code = genCode();
+  const tok = NET.tok;
+  NET.isHost = true; NET.max = max; NET.code = genCode(); NET.everOpen = false; NET.retry = 0;
   NET.slots = Array.from({ length: max }, (_, i) => i === 0 ? { kind: 'host', name: myName(), ch: myCh } : { kind: 'empty' });
   lobbyMsg('Creando la sala…');
   showScreen('lobby'); renderLobby();
+  const ice = await iceServers();
+  if (tok === NET.tok) hostPeer(tok, ice);
+}
+function hostPeer(tok, ice) {
   let p;
-  try { p = newPeer(CFG.peerPrefix + NET.code.toLowerCase()); } catch (e) { lobbyMsg(onlineUnavailable()); return; }
+  try { p = newPeer(roomId(NET.code), ice); } catch (e) { lobbyMsg(onlineUnavailable()); return; }
   NET.peer = p;
-  p.on('open', () => { lobbyMsg('Comparte el código con tus rivales. Cuando entren, toca Empezar.'); renderLobby(); });
+  p.on('open', () => {
+    if (tok !== NET.tok) return;
+    NET.ready = true; NET.everOpen = true; NET.retry = 0;
+    lobbyMsg('Comparte el código con tus rivales. Cuando entren, toca Empezar.'); renderLobby();
+  });
+  // si el celular apaga la pantalla o cambias de app (por ejemplo para mandar el código por WhatsApp),
+  // se corta el aviso al servidor de salas: se vuelve a registrar con el mismo código
+  p.on('disconnected', () => {
+    if (tok !== NET.tok || p.destroyed) return;
+    NET.ready = false; lobbyMsg('Reconectando la sala…'); hostReconnect(tok, p);
+  });
   p.on('error', err => {
-    if (err.type === 'unavailable-id' && NET.isHost && S.mode !== 'host') { hostRoom(max); return; }
+    if (tok !== NET.tok) return;
+    const t = err && err.type;
+    if (t === 'peer-unavailable' || t === 'webrtc') return; // es de un invitado que se fue a medias, no de tu sala
+    if (t === 'unavailable-id') {
+      if (!NET.everOpen) { try { p.destroy(); } catch (e) {} NET.code = genCode(); renderLobby(); hostPeer(tok, ice); return; }
+      hostReconnect(tok, p); return; // el servidor aún guarda la conexión anterior: reintenta en un momento
+    }
+    if (['network', 'server-error', 'socket-error', 'socket-closed', 'disconnected'].includes(t)) { NET.ready = false; lobbyMsg('Se cortó la conexión con el servidor de salas. Reconectando…'); hostReconnect(tok, p); return; }
     lobbyMsg(netErr(err));
   });
   p.on('connection', conn => {
     conn.on('open', () => {});
     conn.on('data', d => hostData(conn, d));
     conn.on('close', () => hostDrop(conn));
+    conn.on('error', () => {});
   });
 }
+function hostReconnect(tok, p) {
+  clearTimeout(NET.rt);
+  NET.retry = (NET.retry || 0) + 1;
+  NET.rt = setTimeout(() => {
+    if (tok !== NET.tok || p.destroyed) return;
+    if (p.disconnected) { try { p.reconnect(); } catch (e) {} }
+    NET.rt = setTimeout(() => { if (tok === NET.tok && !p.destroyed && p.disconnected) hostReconnect(tok, p); }, 6000);
+  }, Math.min(8000, 800 * NET.retry));
+}
+document.addEventListener('visibilitychange', () => {
+  const p = NET.peer;
+  if (document.visibilityState === 'visible' && p && !p.destroyed && p.disconnected && NET.isHost) { NET.retry = 0; hostReconnect(NET.tok, p); }
+});
 function onlineUnavailable() { return 'El modo en línea funciona cuando el juego está subido a internet (por ejemplo en Vercel). Aquí puedes jugar contra la CPU.'; }
 function hostData(conn, d) {
   if (!d || typeof d !== 'object') return;
@@ -1624,19 +1698,35 @@ function hostStart(fillCpu) {
   NET.slots.forEach((s, i) => { if (s.kind === 'net') try { s.conn.send({ t: 'start', roster: pub, you: i, sg: stageSel }); } catch (e) {} });
   startMatch(roster, 'host', 0, stageSel);
 }
-function joinRoom(code) {
+// ---- invitado
+function joinMsg(t, retry) { $('joinMsg').textContent = t; $('bJoinRetry').hidden = !retry; }
+const hasTurn = ice => ice.some(s => [].concat(s.urls || []).some(u => /^turns?:/.test(u)));
+async function joinRoom(code, again, relay) {
   netClose();
-  code = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (code.length !== 4) { $('joinMsg').textContent = 'El código tiene 4 letras o números.'; return; }
-  $('joinMsg').textContent = 'Conectando…';
+  const tok = NET.tok;
+  code = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (code.length !== 4) { joinMsg('El código tiene 4 letras o números.'); return; }
+  NET.code = code; NET.lastJoin = code;
+  joinMsg(relay ? 'La conexión directa no funcionó (pasa mucho en el mismo wifi). Probando por otra ruta…' : again ? 'Buscando la sala otra vez…' : 'Conectando…');
+  const ice = await iceServers();
+  if (tok !== NET.tok) return;
   let p;
-  try { p = newPeer(); } catch (e) { $('joinMsg').textContent = onlineUnavailable(); return; }
-  NET.peer = p; NET.code = code;
+  try { p = newPeer(null, ice, relay); } catch (e) { joinMsg(onlineUnavailable()); return; }
+  NET.peer = p;
+  const fail = (t) => { if (tok !== NET.tok) return; netClose(); joinMsg(t, true); };
+  // si la ruta directa no abre (mismo wifi con aislamiento de clientes, router sin "hairpin", nombres .local),
+  // se repite una sola vez forzando el servidor TURN, que queda fuera de la casa y retransmite la partida
+  const direct = (t) => { if (tok !== NET.tok) return; if (!relay && hasTurn(ice)) { netClose(); joinRoom(code, true, true); } else fail(t); };
+  NET.timer = setTimeout(() => fail('La conexión tarda demasiado. Revisa que el anfitrión tenga la sala abierta en su pantalla y toca Reintentar. Si sigue igual, que uno de los dos use datos móviles.'), 25000);
   p.on('open', () => {
-    const c = p.connect(CFG.peerPrefix + code.toLowerCase(), { reliable: true });
+    if (tok !== NET.tok) return;
+    if (!relay) joinMsg('Conectando con la sala…');
+    const c = p.connect(roomId(code), { reliable: true });
     NET.host = c;
-    NET.timer = setTimeout(() => { if (!c.open) $('joinMsg').textContent = 'La conexión tarda demasiado. Puede que tu red no permita conexiones directas; prueba con otra red (por ejemplo datos móviles o wifi).'; }, 15000);
-    c.on('open', () => { clearTimeout(NET.timer); c.send({ t: 'join', name: myName(), ch: myCh }); });
+    NET.rt = setTimeout(() => { if (!c.open) direct(P2P_FAIL); }, relay ? 20000 : (CFG.relayAfterMs || 9000));
+    c.on('open', () => { if (tok !== NET.tok) return; clearTimeout(NET.timer); clearTimeout(NET.rt); c.send({ t: 'join', name: myName(), ch: myCh }); });
+    c.on('iceStateChanged', s => { if (s === 'failed' && tok === NET.tok && !c.open) direct(P2P_FAIL); });
+    c.on('error', () => {});
     c.on('data', guestData);
     c.on('close', () => {
       if (NET.host !== c) return;
@@ -1644,14 +1734,23 @@ function joinRoom(code) {
       if (S.mode === 'guest' || screenNow === 'lobby') { leaveToMenu(); toast('La sala se cerró o se perdió la conexión'); }
     });
   });
-  p.on('error', err => { $('joinMsg').textContent = netErr(err); });
+  p.on('error', err => {
+    if (tok !== NET.tok) return;
+    const t = err && err.type;
+    // la sala puede estar reconectándose (el anfitrión cambió de app): se busca una vez más
+    if (t === 'peer-unavailable') { if (!again) { clearTimeout(NET.timer); NET.timer = setTimeout(() => { if (tok === NET.tok) joinRoom(code, true); }, 3000); joinMsg('Buscando la sala…'); return; }
+      fail(`No encontré la sala ${code}. Revisa el código y que el anfitrión tenga la sala abierta en su pantalla.`); return; }
+    if (NET.host && NET.host.open && t !== 'browser-incompatible') return; // ya estás dentro: el aviso al servidor de salas no hace falta
+    if (t === 'webrtc') { direct(P2P_FAIL); return; }
+    fail(netErr(err));
+  });
 }
 function guestData(d) {
   if (!d || typeof d !== 'object') return;
   switch (d.t) {
     case 'welcome': NET.mySlot = d.slot; NET.code = d.code; showScreen('lobby'); lobbyMsg('Estás dentro. Elige tu personaje y espera a que el anfitrión empiece.'); break;
-    case 'full': $('joinMsg').textContent = 'La sala está llena.'; break;
-    case 'busy': $('joinMsg').textContent = 'Esa sala ya está en plena pelea. Espera a que termine.'; break;
+    case 'full': joinMsg('La sala está llena.'); break;
+    case 'busy': joinMsg('Esa sala ya está en plena pelea. Espera a que termine y toca Reintentar.', true); break;
     case 'lobby':
       NET.lastLobby = d;
       if (d.sg !== undefined) { stageSel = clamp(d.sg | 0, 0, STAGES.length - 1); if (S.mode !== 'guest' || S.phase === 'menu') setStage(stageSel); }
@@ -1790,7 +1889,7 @@ seg('lstg', pickStage);
 seg('ostg', v => { pickStage(v); if (NET.isHost) broadcastLobby(); });
 $('bLocal').addEventListener('click', () => { audioOn(); showScreen('local'); });
 $('bCreate').addEventListener('click', () => { audioOn(); showScreen('create'); });
-$('bJoin').addEventListener('click', () => { audioOn(); showScreen('join'); $('joinMsg').textContent = ''; $('code').focus(); });
+$('bJoin').addEventListener('click', () => { audioOn(); showScreen('join'); joinMsg(''); $('code').focus(); });
 for (const b of document.querySelectorAll('[data-back]')) b.addEventListener('click', () => { netClose(); showScreen('menu'); });
 $('bLocalGo').addEventListener('click', () => {
   const picks = [];
@@ -1816,6 +1915,7 @@ $('bLocalGo').addEventListener('click', () => {
 });
 $('bCreateGo').addEventListener('click', () => hostRoom(onlineMax));
 $('bJoinGo').addEventListener('click', () => joinRoom($('code').value));
+$('bJoinRetry').addEventListener('click', () => joinRoom(NET.lastJoin || $('code').value));
 $('code').addEventListener('keydown', e => { if (e.key === 'Enter') joinRoom($('code').value); });
 $('code').addEventListener('input', () => { $('code').value = $('code').value.toUpperCase(); });
 
@@ -1824,7 +1924,7 @@ function lobbyMsg(t) { $('lobbyMsg').textContent = t; }
 function renderLobby(st) {
   st = st || (NET.isHost ? lobbyState() : NET.lastLobby);
   if (!st) return;
-  $('lcode').textContent = st.code || NET.code;
+  $('lcode').textContent = NET.isHost && !NET.everOpen ? '····' : (st.code || NET.code);
   const mine = NET.isHost ? 0 : NET.mySlot;
   $('slots').innerHTML = st.slots.map((s, i) => {
     if (s.kind === 'empty') return `<li class="empty"><span class="n">${i + 1}</span><em>Esperando jugador…</em></li>`;
@@ -1854,7 +1954,7 @@ $('bPick').addEventListener('click', () => {
 $('bStart').addEventListener('click', () => hostStart(false));
 $('bStartCpu').addEventListener('click', () => hostStart(true));
 $('bLeave').addEventListener('click', leaveToMenu);
-$('bCopy').addEventListener('click', async () => { try { await navigator.clipboard.writeText(NET.code); toast('Código copiado'); } catch (e) { toast('Código: ' + NET.code); } });
+$('bCopy').addEventListener('click', async () => { if (!NET.everOpen) { toast('Espera un momento: la sala aún se está creando'); return; } try { await navigator.clipboard.writeText(NET.code); toast('Código copiado'); } catch (e) { toast('Código: ' + NET.code); } });
 
 // ---- fin de la pelea
 function showEnd() {

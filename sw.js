@@ -1,6 +1,6 @@
 /* Service worker: guarda el juego para que abra rápido y funcione sin internet (contra la CPU).
    Primero intenta la red, así siempre carga la versión más nueva cuando hay conexión. */
-const CACHE = 'duelo-nucleos-v4';
+const CACHE = 'duelo-nucleos-v5';
 const FILES = ['./', 'index.html', 'game.js', 'config.js', 'personajes.js', 'lib/three.min.js', 'lib/GLTFLoader.js', 'lib/SkeletonUtils.js', 'lib/peerjs.min.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png',
   'personajes/spreen.webp', 'personajes/westcol.webp', 'personajes/lacobra.webp', 'personajes/auronplay.webp', 'personajes/rubius.webp', 'personajes/davoo.webp'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
