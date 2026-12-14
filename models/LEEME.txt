@@ -1,0 +1,2 @@
+Pon aquí tus modelos 3D (opcional): spreen.glb, westcol.glb, lacobra.glb, auronplay.glb, rubius.glb, davoo.glb.
+Los detalles están en el README, sección "Poner modelos 3D propios".
